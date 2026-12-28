@@ -433,13 +433,16 @@ pub fn ltcube_main(scfile: &str, evfile: &str, outfile: &str,
 
     // run worker
     let lttot: f64;
-    let chunk_size = npix/nthr;
+    // Include the final partial chunk. For small maps there can be fewer
+    // nonempty chunks than requested threads.
+    let chunk_size = npix.div_ceil(nthr);
+    let nchunks = npix.div_ceil(chunk_size);
     let mut ltfd08iter = ltfd08.axis_chunks_iter_mut(Axis(0), chunk_size);
     let mut ltfd64iter = ltfd64.axis_chunks_iter_mut(Axis(0), chunk_size);
     let mut lttintiter = lttint.axis_chunks_iter_mut(Axis(0), chunk_size);
     let mut lttint8iter= lttint8.axis_chunks_iter_mut(Axis(0), chunk_size);
 
-    if nthr == 1 {
+    if nchunks == 1 {
         let mut ltfd08p = ltfd08iter.next().unwrap();
         let mut ltfd64p = ltfd64iter.next().unwrap();
         let mut lttintp = lttintiter.next().unwrap();
@@ -453,13 +456,13 @@ pub fn ltcube_main(scfile: &str, evfile: &str, outfile: &str,
             &scobj, &gtiobj, &hpxobj, zmin, zmax, nthetabins, nphibins, lincth,
             idxlo, idxhi, 0, npix, pb);
     } else {
-        let mut lttots = Array1::<f64>::zeros(nthr);
+        let mut lttots = Array1::<f64>::zeros(nchunks);
         let mut lttotsiter = lttots.axis_chunks_iter_mut(Axis(0), 1);
 
         thread::scope(|scope| {
             let mpb = MultiProgress::new();
 
-            for ith in 0..nthr {
+            for ith in 0..nchunks {
                 let mut ltfd08p = ltfd08iter.next().unwrap();
                 let mut ltfd64p = ltfd64iter.next().unwrap();
                 let mut lttintp = lttintiter.next().unwrap();
@@ -489,7 +492,7 @@ pub fn ltcube_main(scfile: &str, evfile: &str, outfile: &str,
     }
 
     let dtime = stopwatch.elapsed();
-    println!("[{}] >>> runtime = {:?} x {}, livetime = {} sec <<<", get_time_str(), dtime, nthr, lttot);
+    println!("[{}] >>> runtime = {:?} x {}, livetime = {} sec <<<", get_time_str(), dtime, nchunks, lttot);
 
     // create a new file & remove duplicated one
     match std::fs::metadata(outfile) {
