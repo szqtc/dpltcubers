@@ -1,14 +1,12 @@
 use std::f64::consts;
-use rayon::prelude::*;
 use std::io::{Error, ErrorKind};
-use itertools::izip;
-use ndarray::prelude::*;
-use ndarray::ViewRepr;
+use ndarray::Array;
 use hifitime::prelude::*;
 use fitsio::FitsFile;
 use fitsio::tables::{ColumnDescription, ColumnDataType};
 use indicatif::{ProgressBar, ProgressStyle};
 
+mod kernel;
 pub mod bisect;
 #[cfg(feature = "python")]
 mod python;
@@ -173,200 +171,6 @@ pub fn get_time_str() -> String {
     dt.format("%Y-%m-%d %H:%M:%S").to_string()
 }
 
-fn ltcube_worker(
-    ltfd08: &mut ArrayBase<ViewRepr<&mut f64>, Dim<[usize; 3]>>,
-    ltfd64: &mut ArrayBase<ViewRepr<&mut f64>, Dim<[usize; 3]>>,
-    lttint: &mut ArrayBase<ViewRepr<&mut f64>, Dim<[usize; 3]>>,
-    lttint8: &mut ArrayBase<ViewRepr<&mut f64>, Dim<[usize; 3]>>,
-    scobj: &Spacecraft, gtiobj: &GoodTimeIntervals, hpxobj: &HealpixCoordinates,
-    zmin: f64, zmax: f64, ntheta: usize, nphi: usize, lincth: bool,
-    isclo: usize, ischi: usize, // isclo <= isc <= ischi
-    ipixlo: usize, ipixhi: usize, // ipixlo <= ipix < ipixhi
-    pgbar: &ProgressBar
-) -> f64 {
-    let npix: usize = ipixhi-ipixlo;
-    let nthetaf64: f64 = ntheta as f64;
-    let nphif64: f64 = nphi as f64;
-
-    let inv_1_minus_ctheta_min = 1.0 / (1.0 - CTHETA_MIN);
-    // let nphi_over_2pi = nphif64/consts::PI/2.;
-
-    let mut cosphi_lut: Vec<f64> = (0..=nphi/2).map(|v| ((v as f64)/nphif64*2.*consts::PI).cos()).collect();
-    let (iphi_left, iphi_right) = ((nphi+1)/2, nphi/2);
-    if cosphi_lut.len()*2 <= nphi+1 {
-        cosphi_lut.push(-1.);
-    }
-    cosphi_lut.reverse(); // sort the array
-
-    let coszmax = (zmax*D2R).cos();
-    let coszmin = (zmin*D2R).cos();
-    let sinthsk: Vec<f64> = hpxobj.decs_r[ipixlo..ipixhi].iter().map(|v| v.cos()).collect();
-    let costhsk: Vec<f64> = hpxobj.decs_r[ipixlo..ipixhi].iter().map(|v| v.sin()).collect();
-    let sinskphis: Vec<f64> = hpxobj.ras_r[ipixlo..ipixhi].iter().map(|v| v.sin()).collect();
-    let cosskphis: Vec<f64> = hpxobj.ras_r[ipixlo..ipixhi].iter().map(|v| v.cos()).collect();
-
-    let mut lttot: f64 = 0.;
-    let mut reported = isclo;
-    let mut isc = isclo;
-    let mut sstop: f64 = scobj.tstop[isclo];
-    let sstoplast: f64 = scobj.tstop[ischi];
-    let mut sstrt: f64;
-
-    for (gstrt, gstop, isfd64) in izip!(&gtiobj.tgstart, &gtiobj.tgstop, &gtiobj.isfd64) {
-        while sstop<=*gstrt && isc<ischi {
-            isc += 1;
-            sstop = scobj.tstop[isc];
-        }
-
-        if *gstrt >= sstoplast {
-            break;
-        }
-
-        while isc<=ischi {
-            // drop the time intervals
-            if scobj.in_saa[isc] || scobj.lvtime[isc]<=0. {
-                //println!("{}, {}", scobj.in_saa[isc], scobj.lvtime[isc]);
-                isc += 1;
-                continue;
-            }
-            // Batch progress updates across tiles to limit atomic contention.
-            if isc - reported >= 1024 {
-                pgbar.inc((isc - reported) as u64 * npix as u64);
-                reported = isc;
-            }
-
-            // break the loop
-            sstrt = scobj.tstart[isc];
-            sstop = scobj.tstop[isc];
-            if sstrt>= *gstop {
-                break;
-            }
-
-            // prepare angles
-            let sdtmid = (sstrt+sstop)/2. - TLTRF_MET_REF;
-            let srax_r = scobj.ra_x[isc]*D2R;
-            let sray_r = scobj.ra_y[isc]*D2R;
-            let sraz_r = scobj.ra_z[isc]*D2R;
-            let srazth_r = scobj.ra_zth[isc]*D2R;
-            let (sinrax, cosrax) = srax_r.sin_cos();
-            let (sinray, cosray) = sray_r.sin_cos();
-            let (sinraz, cosraz) = sraz_r.sin_cos();
-            let (sinrazth, cosrazth) = srazth_r.sin_cos();
-
-            let sdcx_r = scobj.dec_x[isc]*D2R;
-            let sdcy_r = scobj.dec_y[isc]*D2R;
-            let sdcz_r = scobj.dec_z[isc]*D2R;
-            let sdczth_r = scobj.dec_zth[isc]*D2R;
-            let (costhx, sinthx) = sdcx_r.sin_cos();
-            let (costhy, sinthy) = sdcy_r.sin_cos();
-            let (costhz, sinthz) = sdcz_r.sin_cos();
-            let (costhzth, sinthzth) = sdczth_r.sin_cos();
-
-            // calc livetime
-            let frtl: f64 = if sstrt< *gstrt {
-                *gstrt
-            } else {
-                sstrt
-            };
-            let frth: f64 = if sstop> *gstop {
-                *gstop
-            } else {
-                sstop
-            };
-            let slt = scobj.lvtime[isc]*(frth-frtl)/(sstop-sstrt);
-            let slttmid = slt*sdtmid;
-            lttot += slt;
-
-            // loop the healpix pixels
-            for ipix0 in 0..npix {
-                let costh: f64 = costhsk[ipix0];
-                let sinth: f64 = sinthsk[ipix0];
-                let cosskphi: f64 = cosskphis[ipix0];
-                let sinskphi: f64 = sinskphis[ipix0];
-
-                // constrain the zenith angle
-                let cos_skphi_minus_razth = cosskphi*cosrazth + sinskphi*sinrazth;
-                let cossepzth = (costhzth*costh + sinthzth*sinth*cos_skphi_minus_razth).min(1.);
-                if cossepzth<coszmax || cossepzth>coszmin {
-                    continue;
-                }
-
-                // calc the inclination angle
-                let cos_skphi_minus_raz = cosskphi*cosraz + sinskphi*sinraz;
-                let cossepz = (-(costhz*costh + sinthz*sinth*cos_skphi_minus_raz)).min(1.);
-                if cossepz<=CTHETA_MIN { // too large inclination angle
-                    continue;
-                }
-
-                // calc index of theta bins
-                let idxval: f64 = if lincth {
-                    (1.-cossepz)*inv_1_minus_ctheta_min * nthetaf64
-                } else {
-                    ((1.-cossepz)*inv_1_minus_ctheta_min).sqrt() * nthetaf64
-                };
-                let itheta: usize = ntheta-1 - (idxval as usize);
-
-                // calc index of phi bins
-                let iphi: usize;
-                // let iphi2: usize;
-                if nphi>1 && cossepz<1. {
-                    let sinsepz = (1.-cossepz*cossepz).sqrt();
-                    let cos_skphi_minus_rax = cosskphi*cosrax + sinskphi*sinrax;
-                    let cossepx = -(costhx*costh + sinthx*sinth*cos_skphi_minus_rax);
-                    let cosphi = cossepx/sinsepz;
-
-                    if cosphi<=-1. {
-                        iphi = nphi/2;
-                    } else if cosphi >= 1. {
-                        iphi = 0;
-                    } else {
-                        let iphiraw = bisect::bisect_left(&cosphi_lut, &cosphi); // not at boundary
-
-                        // let phi = cosphi.acos(); // may further improve by 25% if replaced with look up table
-                        let cos_skphi_minus_ray = (cosskphi*cosray + sinskphi*sinray).min(1.).max(-1.);
-                        if costhy*costh+sinthy*sinth*cos_skphi_minus_ray <= 0. {
-                            // 0 -- 180 deg
-                            // iphi2 = (phi*nphi_over_2pi) as usize;
-                            iphi = iphi_left-iphiraw;
-                        } else {
-                            // 180 -- 360 deg
-                            // iphi2 = (nphif64 - phi*nphi_over_2pi) as usize;
-                            iphi = iphi_right+iphiraw-1;
-                        }
-                        // if iphi!=iphi2 {
-                        //     println!("iphi={}, iphi2={}", iphi, iphi2);
-                        // }
-                    }
-                } else {
-                    iphi = 0;
-                }
-
-                // set the array
-                //println!("{} {} {}", ipix0, itheta, iphi);
-                let array_idx = [ipix0, iphi, itheta];
-                lttint[array_idx] += slttmid;
-                if *isfd64 {
-                    ltfd64[array_idx] += slt;
-                } else {
-                    ltfd08[array_idx] += slt;
-                    lttint8[array_idx] += slttmid;
-                }
-            }
-            // assert!(false);
-
-            if *gstop >= sstop {
-                isc+=1;
-            } else {
-                break;
-            }
-        }
-    }
-    pgbar.inc((ischi + 1 - reported) as u64 * npix as u64);
-
-    lttot
-}
-
-
 pub fn ltcube_main(scfile: &str, evfile: &str, outfile: &str,
     order: u32, nthetabins: usize, nphibins: usize, zmin: f64, zmax: f64, nthreads: usize, lincth: bool)
     -> Result<(), Box<dyn std::error::Error>>
@@ -415,59 +219,32 @@ pub fn ltcube_main(scfile: &str, evfile: &str, outfile: &str,
     // println!("{:?}", cthetabounds);
     // println!("{:?}", phibounds);
 
-    let mut ltfd08 = Array3::<f64>::zeros([npix, nphibins, nthetabins]);
-    let mut ltfd64 = Array3::<f64>::zeros([npix, nphibins, nthetabins]);
-    let mut lttint = Array3::<f64>::zeros([npix, nphibins, nthetabins]);
-    let mut lttint8= Array3::<f64>::zeros([npix, nphibins, nthetabins]);
+    let size = npix.checked_mul(nphibins).and_then(|n| n.checked_mul(nthetabins))
+        .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "cube size overflow"))?;
+    let mut ltfd08 = vec![0.; size];
+    let mut ltfd64 = vec![0.; size];
+    let mut lttint = vec![0.; size];
+    let mut lttint8 = vec![0.; size];
 
     // find the min/max index
     println!("[{}] calculating ltcube ...", get_time_str());
     let stopwatch = std::time::Instant::now();
 
-    let idxlo = (bisect::bisect_right(&scobj.tstart, &gtimin)-1).max(0);
-    let idxhi = (bisect::bisect_left(&scobj.tstart, &gtimax)+1).min(nsc-1);
-    assert!(idxlo<=idxhi);
-
-    let tmin = scobj.tstart[idxlo].max(gtimin);
-    let tmax = scobj.tstop[idxhi].min(gtimax);
-    // debug
-    //println!("idxlo={}, idxhi={}", idxlo, idxhi);
-    //println!("gtitmin={}, gtitmax={}", gtimin, gtimax);
-    //println!("sctmin={}, sctmax={}", scobj.tstart[idxlo], scobj.tstop[idxhi]);
-    //println!("tmin={}, tmax={}", tmin, tmax);
-
-    // Give Rayon multiple independent pixel tiles per worker. Each tile
-    // reads the same SC/GTI records in order and owns its four output slices.
+    let (tmin, tmax) = (gtimin, gtimax);
+    let first = scobj.tstop.partition_point(|&t| t <= tmin);
+    let end = scobj.tstart.partition_point(|&t| t < tmax);
     let workers = nthr.min(npix);
-    let chunk_size = npix.div_ceil(workers * 8).clamp(256, 1024)
-        .min(npix.div_ceil(workers));
     let pool = rayon::ThreadPoolBuilder::new().num_threads(workers).build()?;
-    let progress = ProgressBar::new((idxhi - idxlo + 1) as u64 * npix as u64);
+    let progress = ProgressBar::new(end.saturating_sub(first) as u64);
     progress.set_style(ProgressStyle::with_template(
         "Livetime [{elapsed_precise}] {bar:40.cyan/blue} {percent:>3}% ETA {eta_precise}",
     )?);
-    let lttot = pool.install(|| {
-        (
-            ltfd08.axis_chunks_iter_mut(Axis(0), chunk_size),
-            ltfd64.axis_chunks_iter_mut(Axis(0), chunk_size),
-            lttint.axis_chunks_iter_mut(Axis(0), chunk_size),
-            lttint8.axis_chunks_iter_mut(Axis(0), chunk_size),
-        )
-            .into_par_iter()
-            .enumerate()
-            .map(|(tile, (mut ll, mut hl, mut tint, mut tint8))| {
-                let lo = tile * chunk_size;
-                let hi = lo + ll.len_of(Axis(0));
-                ltcube_worker(
-                    &mut ll, &mut hl, &mut tint, &mut tint8,
-                    &scobj, &gtiobj, &hpxobj, zmin, zmax, nthetabins, nphibins,
-                    lincth, idxlo, idxhi, lo, hi, &progress,
-                )
-            })
-            // Livetime is a property of the SC/GTI selection, identical for all tiles.
-            .reduce_with(|first, _| first)
-            .expect("HEALPix grid has at least one tile")
-    });
+    let bins = kernel::Binning::new(nthetabins, nphibins, lincth, zmin, zmax);
+    let lttot = pool.install(|| bins.integrate(
+        &scobj, &gtiobj, &hpxobj,
+        [&mut ltfd08, &mut ltfd64, &mut lttint, &mut lttint8],
+        &progress,
+    ));
     progress.finish();
     drop(pool);
 
@@ -508,10 +285,10 @@ pub fn ltcube_main(scfile: &str, evfile: &str, outfile: &str,
     let des1 = [col1, col2, col3, col4, col5, col6];
     let hdu1 = fptr.create_table("EXPOSURE".to_string(), &des1)?;
 
-    hdu1.write_col(&mut fptr, "LL", &ltfd08.flatten().to_vec())?;
-    hdu1.write_col(&mut fptr, "HL", &ltfd64.flatten().to_vec())?;
-    hdu1.write_col(&mut fptr, "TINT", &lttint.flatten().to_vec())?;
-    hdu1.write_col(&mut fptr, "TINTLL", &lttint8.flatten().to_vec())?;
+    hdu1.write_col(&mut fptr, "LL", &ltfd08)?;
+    hdu1.write_col(&mut fptr, "HL", &ltfd64)?;
+    hdu1.write_col(&mut fptr, "TINT", &lttint)?;
+    hdu1.write_col(&mut fptr, "TINTLL", &lttint8)?;
     hdu1.write_col(&mut fptr, "RA", &hpxobj.get_ras_deg())?;
     hdu1.write_col(&mut fptr, "DEC", &hpxobj.get_decs_deg())?;
 
