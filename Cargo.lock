@@ -223,6 +223,7 @@ dependencies = [
  "ndarray",
  "num_cpus",
  "pyo3",
+ "rayon",
  "whoami",
 ]
 
@@ -518,6 +519,7 @@ dependencies = [
  "portable-atomic",
  "portable-atomic-util",
  "rawpointer",
+ "rayon",
 ]
 
 [[package]]

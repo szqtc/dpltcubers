@@ -4,11 +4,9 @@ version = "0.2.6"
 edition = "2024"
 
 [features]
-default = ["cli"]
-# Build the command-line program `target/release/dpltcubers`.
-# Both targets live in the same lib, so cli implies python: otherwise a plain
-# `cargo build --release` would overwrite the importable .so without the module.
-cli = ["dep:getopts", "python"]
+# Keep the Python extension in default builds. Release archives only need the CLI.
+default = ["cli", "python"]
+cli = ["dep:getopts"]
 # Build the PyO3 module `target/release/libdpltcubers.so` (importable as
 # `libdpltcubers`); one shared library, no wrapper files.
 python = ["dep:pyo3"]
@@ -18,7 +16,8 @@ getopts = { version = "0.2.23", optional = true }
 whoami = "1.6.0"
 chrono = "0.4.44"
 hifitime = "4.3.2"
-ndarray = "0.16.1"
+ndarray = { version = "0.16.1", features = ["rayon"] }
+rayon = "1.12"
 fitsio = {version = "0.21.9", features = ["fitsio-src"]}
 fitsio-sys = {version = "0.5.7", features = ["fitsio-src"]}
 cdshealpix = "0.9.1"

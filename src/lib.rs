@@ -1,5 +1,5 @@
 use std::f64::consts;
-use std::thread;
+use rayon::prelude::*;
 use std::io::{Error, ErrorKind};
 use itertools::izip;
 use ndarray::prelude::*;
@@ -7,7 +7,7 @@ use ndarray::ViewRepr;
 use hifitime::prelude::*;
 use fitsio::FitsFile;
 use fitsio::tables::{ColumnDescription, ColumnDataType};
-use indicatif::{ProgressBar, MultiProgress, ProgressStyle};
+use indicatif::{ProgressBar, ProgressStyle};
 
 pub mod bisect;
 #[cfg(feature = "python")]
@@ -182,7 +182,7 @@ fn ltcube_worker(
     zmin: f64, zmax: f64, ntheta: usize, nphi: usize, lincth: bool,
     isclo: usize, ischi: usize, // isclo <= isc <= ischi
     ipixlo: usize, ipixhi: usize, // ipixlo <= ipix < ipixhi
-    pgbar: ProgressBar
+    pgbar: &ProgressBar
 ) -> f64 {
     let npix: usize = ipixhi-ipixlo;
     let nthetaf64: f64 = ntheta as f64;
@@ -206,6 +206,7 @@ fn ltcube_worker(
     let cosskphis: Vec<f64> = hpxobj.ras_r[ipixlo..ipixhi].iter().map(|v| v.cos()).collect();
 
     let mut lttot: f64 = 0.;
+    let mut reported = isclo;
     let mut isc = isclo;
     let mut sstop: f64 = scobj.tstop[isclo];
     let sstoplast: f64 = scobj.tstop[ischi];
@@ -228,7 +229,11 @@ fn ltcube_worker(
                 isc += 1;
                 continue;
             }
-            pgbar.set_position((isc-isclo).try_into().unwrap());
+            // Batch progress updates across tiles to limit atomic contention.
+            if isc - reported >= 1024 {
+                pgbar.inc((isc - reported) as u64 * npix as u64);
+                reported = isc;
+            }
 
             // break the loop
             sstrt = scobj.tstart[isc];
@@ -356,7 +361,7 @@ fn ltcube_worker(
             }
         }
     }
-    pgbar.finish_and_clear();
+    pgbar.inc((ischi + 1 - reported) as u64 * npix as u64);
 
     lttot
 }
@@ -431,68 +436,43 @@ pub fn ltcube_main(scfile: &str, evfile: &str, outfile: &str,
     //println!("sctmin={}, sctmax={}", scobj.tstart[idxlo], scobj.tstop[idxhi]);
     //println!("tmin={}, tmax={}", tmin, tmax);
 
-    // run worker
-    let lttot: f64;
-    // Include the final partial chunk. For small maps there can be fewer
-    // nonempty chunks than requested threads.
-    let chunk_size = npix.div_ceil(nthr);
-    let nchunks = npix.div_ceil(chunk_size);
-    let mut ltfd08iter = ltfd08.axis_chunks_iter_mut(Axis(0), chunk_size);
-    let mut ltfd64iter = ltfd64.axis_chunks_iter_mut(Axis(0), chunk_size);
-    let mut lttintiter = lttint.axis_chunks_iter_mut(Axis(0), chunk_size);
-    let mut lttint8iter= lttint8.axis_chunks_iter_mut(Axis(0), chunk_size);
-
-    if nchunks == 1 {
-        let mut ltfd08p = ltfd08iter.next().unwrap();
-        let mut ltfd64p = ltfd64iter.next().unwrap();
-        let mut lttintp = lttintiter.next().unwrap();
-        let mut lttint8p= lttint8iter.next().unwrap();
-
-        let pb = ProgressBar::new((idxhi-idxlo+1).try_into().unwrap());
-        pb.set_style(ProgressStyle::with_template("[{elapsed_precise}] {bar:50}  {percent:>3}%  ETA: {eta}").unwrap());
-
-        lttot = ltcube_worker(&mut ltfd08p, &mut ltfd64p,
-            &mut lttintp, &mut lttint8p,
-            &scobj, &gtiobj, &hpxobj, zmin, zmax, nthetabins, nphibins, lincth,
-            idxlo, idxhi, 0, npix, pb);
-    } else {
-        let mut lttots = Array1::<f64>::zeros(nchunks);
-        let mut lttotsiter = lttots.axis_chunks_iter_mut(Axis(0), 1);
-
-        thread::scope(|scope| {
-            let mpb = MultiProgress::new();
-
-            for ith in 0..nchunks {
-                let mut ltfd08p = ltfd08iter.next().unwrap();
-                let mut ltfd64p = ltfd64iter.next().unwrap();
-                let mut lttintp = lttintiter.next().unwrap();
-                let mut lttint8p= lttint8iter.next().unwrap();
-                let mut lttotsp = lttotsiter.next().unwrap();
-
-                let ipixlop = ith*chunk_size;
-                let ipixhip = std::cmp::min(npix, ipixlop+chunk_size);
-
-                let scobjref = &scobj;
-                let gtiobjref = &gtiobj;
-                let hpxobjref = &hpxobj;
-
-                let pb = ProgressBar::new((idxhi-idxlo+1).try_into().unwrap());
-                let npb = mpb.add(pb);
-                npb.set_style(ProgressStyle::with_template("[{elapsed_precise}] {bar:50}  {percent:>3}%  ETA={eta}").unwrap());
-
-                scope.spawn(move || {
-                    lttotsp[0] = ltcube_worker(&mut ltfd08p, &mut ltfd64p,
-                        &mut lttintp, &mut lttint8p,
-                        scobjref, gtiobjref, hpxobjref, zmin, zmax, nthetabins, nphibins, lincth,
-                        idxlo, idxhi, ipixlop, ipixhip, npb);
-                });
-            }
-        });
-        lttot = lttots[0];
-    }
+    // Give Rayon multiple independent pixel tiles per worker. Each tile
+    // reads the same SC/GTI records in order and owns its four output slices.
+    let workers = nthr.min(npix);
+    let chunk_size = npix.div_ceil(workers * 8).clamp(256, 1024)
+        .min(npix.div_ceil(workers));
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(workers).build()?;
+    let progress = ProgressBar::new((idxhi - idxlo + 1) as u64 * npix as u64);
+    progress.set_style(ProgressStyle::with_template(
+        "Livetime [{elapsed_precise}] {bar:40.cyan/blue} {percent:>3}% ETA {eta_precise}",
+    )?);
+    let lttot = pool.install(|| {
+        (
+            ltfd08.axis_chunks_iter_mut(Axis(0), chunk_size),
+            ltfd64.axis_chunks_iter_mut(Axis(0), chunk_size),
+            lttint.axis_chunks_iter_mut(Axis(0), chunk_size),
+            lttint8.axis_chunks_iter_mut(Axis(0), chunk_size),
+        )
+            .into_par_iter()
+            .enumerate()
+            .map(|(tile, (mut ll, mut hl, mut tint, mut tint8))| {
+                let lo = tile * chunk_size;
+                let hi = lo + ll.len_of(Axis(0));
+                ltcube_worker(
+                    &mut ll, &mut hl, &mut tint, &mut tint8,
+                    &scobj, &gtiobj, &hpxobj, zmin, zmax, nthetabins, nphibins,
+                    lincth, idxlo, idxhi, lo, hi, &progress,
+                )
+            })
+            // Livetime is a property of the SC/GTI selection, identical for all tiles.
+            .reduce_with(|first, _| first)
+            .expect("HEALPix grid has at least one tile")
+    });
+    progress.finish();
+    drop(pool);
 
     let dtime = stopwatch.elapsed();
-    println!("[{}] >>> runtime = {:?} x {}, livetime = {} sec <<<", get_time_str(), dtime, nchunks, lttot);
+    println!("[{}] >>> runtime = {:?} x {}, livetime = {} sec <<<", get_time_str(), dtime, workers, lttot);
 
     // create a new file & remove duplicated one
     match std::fs::metadata(outfile) {
@@ -515,7 +495,7 @@ pub fn ltcube_main(scfile: &str, evfile: &str, outfile: &str,
     hdu0.write_key(&mut fptr, "SCFILE", scfile)?;
     hdu0.write_key(&mut fptr, "CREATOR", (who.clone(), timestr.clone()))?;
     hdu0.write_key(&mut fptr, "HISTORY", format!("dpltrs ver. {}", env!("CARGO_PKG_VERSION")))?;
-    hdu0.write_key(&mut fptr, "HISTORY", format!("DT = {} [sec] x {}", dtime.as_secs_f32(), nthr))?;
+    hdu0.write_key(&mut fptr, "HISTORY", format!("DT = {} [sec] x {}", dtime.as_secs_f32(), workers))?;
 
     // ext1
     let nvec: usize = nthetabins*nphibins;
